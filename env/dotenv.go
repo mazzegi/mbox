@@ -2,6 +2,7 @@ package env
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,9 @@ func loadDotenv(path string) (map[string]any, error) {
 		} else {
 			vs[k] = v
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scanner.scan: %w", err)
 	}
 	return vs, nil
 }
