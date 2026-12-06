@@ -1,8 +1,7 @@
 package errorx
 
 import (
-	"fmt"
-	"strings"
+	"errors"
 )
 
 type Group struct {
@@ -23,17 +22,7 @@ func (g *Group) Append(errs ...error) {
 }
 
 func (g *Group) Error() error {
-	var sl []string
-	for _, err := range g.errs {
-		if err == nil {
-			continue
-		}
-		sl = append(sl, err.Error())
-	}
-	if len(sl) == 0 {
-		return nil
-	}
-	return fmt.Errorf(strings.Join(sl, " | "))
+	return errors.Join(g.errs...)
 }
 
 func (g *Group) IsEmpty() bool {

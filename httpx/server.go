@@ -10,7 +10,7 @@ import (
 	"github.com/mazzegi/mbox/syncx"
 )
 
-func StartServerCtx(ctx context.Context, bind string, handler http.Handler) syncx.ErrorWaitable {
+func StartServerCtx(ctx context.Context, bind string, handler http.Handler) *syncx.WaitGroupErrorWaitable {
 	waitable := syncx.NewWaitGroupErrorWaitable()
 	waitable.Add(1)
 	go func() {
