@@ -29,6 +29,7 @@ const (
 	ComparatorGreaterEqual Comparator = "gteq"
 	ComparatorLike         Comparator = "like"
 	ComparatorIn           Comparator = "in"
+	ComparatorNotIn        Comparator = "nin"
 )
 
 type SortOrder string
@@ -86,6 +87,7 @@ type Query struct {
 	Conditions  []Condition
 	Sorts       []Sort
 	Search      Search
+	Params      map[string]string
 }
 
 func (q Query) FindCondition(name string) (Condition, bool) {

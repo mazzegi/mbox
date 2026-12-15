@@ -223,13 +223,13 @@ func (s *Store[T]) Save(ent T, meta es.MetaData) (UpdateResult, error) {
 	return s.Update(ent, bl.Data, bl.StreamVersion, meta)
 }
 
-func (s *Store[T]) Delete(entityID string, meta es.MetaData) (UpdateResult, error) {
+func (s *Store[T]) Delete(entityID string, meta es.MetaData) (UpdateResult, query.Found, error) {
 	ent, ver, found, err := s.Load(entityID)
 	if err != nil {
-		return UpdateResult{}, fmt.Errorf("load %q: %w", entityID, err)
+		return UpdateResult{}, false, fmt.Errorf("load %q: %w", entityID, err)
 	}
 	if !found {
-		return UpdateResult{}, fmt.Errorf("not found %q", entityID)
+		return UpdateResult{}, false, nil
 	}
 
 	//
@@ -239,11 +239,11 @@ func (s *Store[T]) Delete(entityID string, meta es.MetaData) (UpdateResult, erro
 	}
 	re, err := s.codec.Encode(e)
 	if err != nil {
-		return UpdateResult{}, fmt.Errorf("encode delete event: %w", err)
+		return UpdateResult{}, false, fmt.Errorf("encode delete event: %w", err)
 	}
 	err = s.events.Append(s.StreamID(entityID), ver, re)
 	if err != nil {
-		return UpdateResult{}, fmt.Errorf("append delete event: %w", err)
+		return UpdateResult{}, false, fmt.Errorf("append delete event: %w", err)
 	}
 	newVersion := ver + 1
 
@@ -257,14 +257,14 @@ func (s *Store[T]) Delete(entityID string, meta es.MetaData) (UpdateResult, erro
 	})
 
 	if err != nil {
-		return UpdateResult{}, fmt.Errorf("save snapshot")
+		return UpdateResult{}, false, fmt.Errorf("save snapshot")
 	}
 	return UpdateResult{
 		ID:           entityID,
 		Action:       UpdateActionDelete,
 		Version:      newVersion,
 		StoreVersion: s.events.StoreVersion(),
-	}, nil
+	}, true, nil
 }
 
 func (s *Store[T]) Create(ent T, meta es.MetaData) (UpdateResult, error) {
@@ -377,7 +377,7 @@ func (s *Store[T]) StreamEntities(pageLimit int) <-chan EntityPage[T] {
 	return c
 }
 
-func (s *Store[T]) Query(params es.QueryParams, lo es.LimitOffset) (es.RawEvents, error) {
+func (s *Store[T]) QueryEvents(params es.QueryParams, lo es.LimitOffset) (es.RawEvents, error) {
 	return s.events.QueryWithTypePrefix(s.prefix, params, lo)
 }
 

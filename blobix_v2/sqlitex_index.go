@@ -549,7 +549,7 @@ func (im *SqliteXIndexManager) QueryKeys(bucketName string, indexName string, q 
 		args...,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("query %q: %w", q, err)
+		return nil, fmt.Errorf("query %v: %w", q, err)
 	}
 	defer rows.Close()
 
