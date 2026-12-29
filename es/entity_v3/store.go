@@ -353,10 +353,9 @@ func (s *Store[T]) StreamEntities(pageLimit int) <-chan EntityPage[T] {
 				return
 			}
 			ep := EntityPage[T]{
-				Entities: make([]T, len(kp.Keys)),
-				Idx:      kp.Idx,
+				Idx: kp.Idx,
 			}
-			for i, key := range kp.Keys {
+			for _, key := range kp.Keys {
 				b, found, err := s.snapBucket.Find(key)
 				if err != nil {
 					c <- EntityPage[T]{Error: err}
@@ -369,7 +368,7 @@ func (s *Store[T]) StreamEntities(pageLimit int) <-chan EntityPage[T] {
 				if b.Deleted {
 					continue
 				}
-				ep.Entities[i] = b.Data
+				ep.Entities = append(ep.Entities, b.Data)
 			}
 			c <- ep
 		}
