@@ -5,8 +5,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-
-	"github.com/pkg/errors"
 )
 
 func parseConditionComparator(c string) (Comparator, error) {
@@ -30,7 +28,7 @@ func parseConditionComparator(c string) (Comparator, error) {
 	case ComparatorNotIn:
 		return ComparatorNotIn, nil
 	default:
-		return "", errors.Errorf("invalid comparator")
+		return "", fmt.Errorf("invalid comparator")
 	}
 }
 

@@ -55,25 +55,9 @@ type Store interface {
 	StoreVersion() uint64
 
 	AppendToStream(streamID StreamID, expectedVersion uint64, events ...RawEvent) error
-	Append(events ...RawEvent) error
-
-	AppendToStreamWithSnapshots(streamID StreamID, expectedVersion uint64, events ...RawEventWithSnapshot) error
-	AppendWithSnapshots(events ...RawEventWithSnapshot) error
 
 	LoadSlice(streamID StreamID, lo LimitOffset) (RawEvents, error)
-	LoadSliceUntil(streamID StreamID, lo LimitOffset, until time.Time) (RawEvents, error)
-	LoadSliceDescending(streamID StreamID, lo LimitOffset) (RawEvents, error)
 	LoadSliceFromVersion(streamID StreamID, version uint64, lo LimitOffset) (RawEvents, error)
 
 	Find(id string) (RawEvent, query.Found, error)
-	FindSnapshot(scope, key string) (Snapshot, query.Found, error)
-
-	Query(params QueryParams, lo LimitOffset) (RawEvents, error)
-	QueryWithTypePrefix(prefix string, params QueryParams, lo LimitOffset) (RawEvents, error)
-
-	PurgeBefore(t time.Time) (numDeleted int, err error)
-	AllStreamIDs() ([]StreamID, error)
-
-	LoadLatestFromAll() (RawEvents, error)
-	LoadLatestFrom(streamIDs []string) (RawEvents, error)
 }

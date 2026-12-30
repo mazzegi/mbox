@@ -1,17 +1,17 @@
 package entity_v4
 
 import (
-	"encoding/json"
+	"database/sql"
 	"fmt"
 	"strings"
-	"sync"
-	"time"
 
 	esv2 "github.com/mazzegi/mbox/es_v2"
 	"github.com/mazzegi/mbox/makex"
 	"github.com/mazzegi/mbox/query"
+	"github.com/mazzegi/mbox/sqlitex"
+	"github.com/mazzegi/mbox/sqlx"
 	"github.com/mazzegi/mbox/urn"
-	"github.com/r3labs/diff/v3"
+	"github.com/wI2L/jsondiff"
 )
 
 // go with
@@ -34,30 +34,23 @@ type Deleted[T Entity] struct {
 
 type Changed[T Entity] struct {
 	esv2.Base
-	EntityID  string         `json:"entity_id"`
-	Changelog diff.Changelog `json:"changelog"`
-}
-
-// when the entity model changes, replaced is used
-type Replaced[T Entity] struct {
-	esv2.Base
-	Entity T `json:"entity"`
+	EntityID string         `json:"entity_id"`
+	Patch    jsondiff.Patch `json:"patch"`
 }
 
 type UpdateAction string
 
 const (
-	UpdateActionNone    UpdateAction = "none"
-	UpdateActionCreate  UpdateAction = "create"
-	UpdateActionChange  UpdateAction = "change"
-	UpdateActionDelete  UpdateAction = "delete"
-	UpdateActionReplace UpdateAction = "replace"
+	UpdateActionNone   UpdateAction = "none"
+	UpdateActionCreate UpdateAction = "create"
+	UpdateActionChange UpdateAction = "change"
+	UpdateActionDelete UpdateAction = "delete"
 )
 
 type UpdateResult struct {
 	ID           string
 	Action       UpdateAction
-	Diff         diff.Changelog
+	Patch        jsondiff.Patch
 	Version      uint64
 	StoreVersion uint64
 }
@@ -72,25 +65,41 @@ type Blob[T Entity] struct {
 
 //
 
-func NewStore[T Entity](prefix string, events esv2.Store) *Store[T] {
+func NewStore[T Entity](prefix string, db *sqlitex.DB) (*Store[T], error) {
+	eventStore, err := esv2.NewSqliteXStore(db)
+	if err != nil {
+		return nil, fmt.Errorf("esv2.new_sqlitex_store: %w", err)
+	}
+	snapshotStore, err := newSnapshotStore(db)
+	if err != nil {
+		return nil, fmt.Errorf("new_snapshot_store: %w", err)
+	}
+
 	codec := esv2.NewCodec()
 	codec.Register[Created[T]](urn.Make(prefix, "created").String())
 	codec.Register[Deleted[T]](urn.Make(prefix, "deleted").String())
 	codec.Register[Changed[T]](urn.Make(prefix, "changed").String())
-	codec.Register[Replaced[T]](urn.Make(prefix, "replaced").String())
 
 	return &Store[T]{
-		prefix: prefix,
-		events: events,
-		codec:  codec,
-	}
+		prefix:    prefix,
+		db:        db,
+		events:    eventStore,
+		snapshots: snapshotStore,
+		codec:     codec,
+	}, nil
 }
 
 type Store[T Entity] struct {
-	prefix  string
-	events  esv2.Store
-	codec   *esv2.Codec
-	writeMx sync.Mutex
+	prefix    string
+	db        *sqlitex.DB
+	events    *esv2.SqliteXStore
+	snapshots *snapshotStore
+	codec     *esv2.Codec
+}
+
+func (s *Store[T]) Close() {
+	s.events.Close()
+	s.snapshots.close()
 }
 
 func (s *Store[T]) Codec() *esv2.Codec {
@@ -109,27 +118,6 @@ func (s *Store[T]) StoreVersion() uint64 {
 	return s.events.StoreVersion()
 }
 
-func (s *Store[T]) makeSnapshot(ent T, ver uint64, deleted bool) (esv2.Snapshot, error) {
-	bl := Blob[T]{
-		EntityID:      ent.EntityID(),
-		StreamID:      string(s.StreamID(ent.EntityID())),
-		StreamVersion: ver,
-		Deleted:       deleted,
-		Data:          ent,
-	}
-	blData, err := json.Marshal(bl)
-	if err != nil {
-		return esv2.Snapshot{}, fmt.Errorf("json.marshal blob: %w", err)
-	}
-	snap := esv2.Snapshot{
-		Scope:      s.prefix,
-		Key:        bl.EntityID,
-		ModifiedOn: time.Now().UTC(),
-		Data:       blData,
-	}
-	return snap, nil
-}
-
 func (s *Store[T]) Load(entityID string) (T, query.Found, error) {
 	bl, found, err := s.LoadBlob(entityID)
 	if err != nil {
@@ -142,148 +130,151 @@ func (s *Store[T]) Load(entityID string) (T, query.Found, error) {
 }
 
 func (s *Store[T]) LoadBlob(entityID string) (Blob[T], query.Found, error) {
-	snap, found, err := s.events.FindSnapshot(s.prefix, entityID)
+	bl, found, err := s.snapshots.load[Blob[T]](s.prefix, entityID)
 	if err != nil {
-		return makex.ZeroOf[Blob[T]](), false, fmt.Errorf("events.find_snapshot: %w", err)
+		return makex.ZeroOf[Blob[T]](), false, fmt.Errorf("snapshots.load: %w", err)
 	}
 	if !found {
 		return makex.ZeroOf[Blob[T]](), false, nil
 	}
-	var bl Blob[T]
-	err = json.Unmarshal(snap.Data, &bl)
-	if err != nil {
-		return makex.ZeroOf[Blob[T]](), false, fmt.Errorf("json.unmarshal snaphot data: %w", err)
-	}
 	return bl, true, nil
 }
 
-func (s *Store[T]) Diff(old, new T) (diff.Changelog, error) {
-	cl, err := diff.Diff(old, new)
+func (s *Store[T]) Diff(old, new T) (jsondiff.Patch, error) {
+	// creates RFC 6902 Patch
+	patch, err := jsondiff.Compare(old, new)
 	if err != nil {
-		return nil, fmt.Errorf("diff: %w", err)
+		return nil, fmt.Errorf("jsondiff.compare: %w", err)
 	}
-	return cl, nil
+	return patch, nil
 }
 
 func (s *Store[T]) Save(ent T, meta esv2.MetaData) (UpdateResult, error) {
-	s.writeMx.Lock()
-	defer s.writeMx.Unlock()
+	res, err := sqlx.TransactWithResult(s.db, func(tx *sql.Tx) (UpdateResult, error) {
+		entityID := ent.EntityID()
+		bl, found, err := s.snapshots.loadTx[Blob[T]](tx, s.prefix, entityID)
+		if err != nil {
+			return UpdateResult{}, fmt.Errorf("snapshots.load: %w", err)
+		}
+		switch {
+		case !bool(found) || bl.StreamVersion == 0:
+			return s.createTx(tx, ent, meta)
 
-	entityID := ent.EntityID()
-	bl, found, err := s.LoadBlob(entityID)
-	switch {
-	case bl.Deleted:
-		// reincarnated !!
-		return s.replace(ent, bl.StreamVersion, meta)
-
-	case !bool(found) || bl.StreamVersion == 0:
-		return s.create(ent, meta)
-
-	case err != nil:
-		return UpdateResult{}, fmt.Errorf("load %q: %w", entityID, err)
+		default: // handles also the case that entity was deleted - now it is obviously not any more
+			return s.updateTx(tx, ent, bl.Data, bl.StreamVersion, meta)
+		}
+	})
+	if err != nil {
+		return UpdateResult{}, fmt.Errorf("sqlx.transact: %w", err)
 	}
-	return s.update(ent, bl.Data, bl.StreamVersion, meta)
+	return res, nil
 }
 
-func (s *Store[T]) update(newEnt T, oldEnt T, ver uint64, meta esv2.MetaData) (UpdateResult, error) {
+func (s *Store[T]) updateTx(tx *sql.Tx, newEnt T, oldEnt T, ver uint64, meta esv2.MetaData) (UpdateResult, error) {
 	entityID := oldEnt.EntityID()
 	newEntityID := newEnt.EntityID()
 	if entityID != newEntityID {
 		return UpdateResult{}, fmt.Errorf("old and new have different ids: old=%q; new=%q", entityID, newEntityID)
 	}
-	changelog, err := diff.Diff(oldEnt, newEnt)
+	patch, err := s.Diff(oldEnt, newEnt)
 	if err != nil {
-		// diff failed, this may happen due to model changes - try to replace existing entity
-		return s.replace(newEnt, ver, meta)
+		return UpdateResult{}, fmt.Errorf("diff: %w", err)
 	}
-	if len(changelog) == 0 {
-		//-- entity may not have changed but maybe deleted and created - check this
+	if len(patch) == 0 {
 		return UpdateResult{
 			ID:           entityID,
 			Action:       UpdateActionNone,
 			Version:      ver,
-			StoreVersion: s.events.StoreVersion(),
+			StoreVersion: s.events.StoreVersionTx(tx),
 		}, nil
 	}
 
 	e := Changed[T]{
-		Base:      esv2.MakeBaseWithMeta(meta),
-		EntityID:  entityID,
-		Changelog: changelog,
+		Base:     esv2.MakeBaseV7WithMeta(meta),
+		EntityID: entityID,
+		Patch:    patch,
 	}
-	esv2.WithMeta(e, meta)
-
 	re, err := s.codec.Encode(e)
 	if err != nil {
 		return UpdateResult{}, fmt.Errorf("encode changed event: %w", err)
 	}
-	newVersion := ver + 1
-	snap, err := s.makeSnapshot(newEnt, newVersion, false)
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("make snapshot: %w", err)
-	}
-	err = s.events.AppendToStreamWithSnapshots(s.StreamID(entityID), ver, esv2.RawEventWithSnapshot{
-		Event:    re,
-		Snapshot: snap,
-	})
+	err = s.events.AppendToStreamTx(tx, s.StreamID(entityID), ver, re)
 	if err != nil {
 		return UpdateResult{}, fmt.Errorf("append changed event: %w", err)
 	}
+
+	bl := Blob[T]{
+		EntityID:      entityID,
+		StreamID:      string(s.StreamID(entityID)),
+		StreamVersion: ver + 1,
+		Deleted:       false,
+		Data:          newEnt,
+	}
+	err = s.snapshots.saveTx(tx, s.prefix, entityID, bl)
+	if err != nil {
+		return UpdateResult{}, fmt.Errorf("snapshots.save: %w", err)
+	}
+
 	return UpdateResult{
 		ID:           entityID,
 		Action:       UpdateActionChange,
-		Diff:         changelog,
-		Version:      newVersion,
-		StoreVersion: s.events.StoreVersion(),
+		Patch:        patch,
+		Version:      bl.StreamVersion,
+		StoreVersion: s.events.StoreVersionTx(tx),
 	}, nil
 }
 
 func (s *Store[T]) Delete(entityID string, meta esv2.MetaData) (UpdateResult, error) {
-	s.writeMx.Lock()
-	defer s.writeMx.Unlock()
-
-	bl, found, err := s.LoadBlob(entityID)
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("load_blob %q: %w", entityID, err)
-	}
-	if !found {
-		return UpdateResult{}, fmt.Errorf("no such entity %q", entityID)
-	}
-	if bl.Deleted {
-		return UpdateResult{}, fmt.Errorf("entity %q is already deleted", entityID)
-	}
-	//
-	e := Deleted[T]{
-		Base:     esv2.MakeBaseWithMeta(meta),
-		EntityID: entityID,
-	}
-	re, err := s.codec.Encode(e)
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("encode delete event: %w", err)
-	}
-
-	expVer := bl.StreamVersion
-	snap, err := s.makeSnapshot(bl.Data, bl.StreamVersion+1, true)
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("make_snapshot: %w", err)
-	}
-
-	err = s.events.AppendToStreamWithSnapshots(s.StreamID(entityID), expVer, esv2.RawEventWithSnapshot{
-		Event:    re,
-		Snapshot: snap,
+	res, err := sqlx.TransactWithResult(s.db, func(tx *sql.Tx) (UpdateResult, error) {
+		bl, found, err := s.snapshots.loadTx[Blob[T]](tx, s.prefix, entityID)
+		if err != nil {
+			return UpdateResult{}, fmt.Errorf("load_blob %q: %w", entityID, err)
+		}
+		if !found {
+			return UpdateResult{}, fmt.Errorf("no such entity %q", entityID)
+		}
+		if bl.Deleted {
+			return UpdateResult{}, fmt.Errorf("entity %q is already deleted", entityID)
+		}
+		//
+		e := Deleted[T]{
+			Base:     esv2.MakeBaseWithMeta(meta),
+			EntityID: entityID,
+		}
+		re, err := s.codec.Encode(e)
+		if err != nil {
+			return UpdateResult{}, fmt.Errorf("encode delete event: %w", err)
+		}
+		currVer := bl.StreamVersion
+		err = s.events.AppendToStreamTx(tx, s.StreamID(entityID), currVer, re)
+		if err != nil {
+			return UpdateResult{}, fmt.Errorf("append delete event: %w", err)
+		}
+		newBl := Blob[T]{
+			EntityID:      entityID,
+			StreamID:      string(s.StreamID(entityID)),
+			StreamVersion: currVer + 1,
+			Deleted:       true,
+			Data:          bl.Data,
+		}
+		err = s.snapshots.saveTx(tx, s.prefix, entityID, newBl)
+		if err != nil {
+			return UpdateResult{}, fmt.Errorf("snapshots.save: %w", err)
+		}
+		return UpdateResult{
+			ID:           entityID,
+			Action:       UpdateActionDelete,
+			Version:      newBl.StreamVersion,
+			StoreVersion: s.events.StoreVersionTx(tx),
+		}, nil
 	})
 	if err != nil {
-		return UpdateResult{}, fmt.Errorf("append delete event: %w", err)
+		return UpdateResult{}, fmt.Errorf("sqlx.transact: %w", err)
 	}
-	return UpdateResult{
-		ID:           entityID,
-		Action:       UpdateActionDelete,
-		Version:      bl.StreamVersion,
-		StoreVersion: s.events.StoreVersion(),
-	}, nil
+	return res, nil
 }
 
-func (s *Store[T]) create(ent T, meta esv2.MetaData) (UpdateResult, error) {
+func (s *Store[T]) createTx(tx *sql.Tx, ent T, meta esv2.MetaData) (UpdateResult, error) {
 	e := Created[T]{
 		Base:   esv2.MakeBaseWithMeta(meta),
 		Entity: ent,
@@ -293,69 +284,27 @@ func (s *Store[T]) create(ent T, meta esv2.MetaData) (UpdateResult, error) {
 		return UpdateResult{}, fmt.Errorf("encode created event: %w", err)
 	}
 	entityID := ent.EntityID()
-	snap, err := s.makeSnapshot(ent, 1, false)
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("make_snapshot: %w", err)
-	}
-	err = s.events.AppendToStreamWithSnapshots(s.StreamID(entityID), 0, esv2.RawEventWithSnapshot{
-		Event:    re,
-		Snapshot: snap,
-	})
+
+	err = s.events.AppendToStreamTx(tx, s.StreamID(entityID), 0, re)
 	if err != nil {
 		return UpdateResult{}, fmt.Errorf("append created event: %w", err)
 	}
+	bl := Blob[T]{
+		EntityID:      entityID,
+		StreamID:      string(s.StreamID(entityID)),
+		StreamVersion: 1,
+		Deleted:       false,
+		Data:          ent,
+	}
+	err = s.snapshots.saveTx(tx, s.prefix, entityID, bl)
+	if err != nil {
+		return UpdateResult{}, fmt.Errorf("snapshots.save: %w", err)
+	}
+
 	return UpdateResult{
 		ID:           entityID,
 		Action:       UpdateActionCreate,
 		Version:      1,
-		StoreVersion: s.events.StoreVersion(),
+		StoreVersion: s.events.StoreVersionTx(tx),
 	}, nil
-}
-
-func (s *Store[T]) replace(ent T, ver uint64, meta esv2.MetaData) (UpdateResult, error) {
-	e := Replaced[T]{
-		Base:   esv2.MakeBaseWithMeta(meta),
-		Entity: ent,
-	}
-	re, err := s.codec.Encode(e)
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("encode replaced event: %w", err)
-	}
-	entityID := ent.EntityID()
-	newVer := ver + 1
-	snap, err := s.makeSnapshot(ent, newVer, false)
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("make_snapshot: %w", err)
-	}
-	err = s.events.AppendToStreamWithSnapshots(s.StreamID(entityID), ver, esv2.RawEventWithSnapshot{
-		Event:    re,
-		Snapshot: snap,
-	})
-	if err != nil {
-		return UpdateResult{}, fmt.Errorf("append replaced event: %w", err)
-	}
-	return UpdateResult{
-		ID:           entityID,
-		Action:       UpdateActionReplace,
-		Version:      newVer,
-		StoreVersion: s.events.StoreVersion(),
-	}, nil
-}
-
-type EntityPage[T Entity] struct {
-	Entities []T
-	Error    error
-	Idx      int
-}
-
-func (s *Store[T]) Query(params esv2.QueryParams, lo esv2.LimitOffset) (esv2.RawEvents, error) {
-	return s.events.QueryWithTypePrefix(s.prefix, params, lo)
-}
-
-func (s *Store[T]) EventsSince(ver uint64, limit int) (esv2.RawEvents, error) {
-	rawEs, err := s.events.LoadSlice(esv2.StreamIDAll, esv2.LimitOffset{Offset: ver, Limit: uint64(limit)})
-	if err != nil {
-		return nil, fmt.Errorf("events.load-slice: %w", err)
-	}
-	return rawEs, nil
 }
