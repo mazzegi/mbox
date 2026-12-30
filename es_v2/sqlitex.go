@@ -221,16 +221,28 @@ func (s *SqliteXStore) LoadSlice(streamID StreamID, lo LimitOffset) (RawEvents, 
 	return res, nil
 }
 
-func (s *SqliteXStore) LoadSliceFromVersion(streamID StreamID, version uint64, lo LimitOffset) (RawEvents, error) {
-	var rows *sql.Rows
-	var err error
-	if streamID.IsAll() {
-		rows, err = s.db.Query(`SELECT id, store_index, stream_id, stream_index, occurred_on, recorded_on, type, data
+func (s *SqliteXStore) LoadAllStreamsSliceFromVersion(version uint64, lo LimitOffset) (RawEvents, error) {
+	rows, err := s.db.Query(`SELECT id, store_index, stream_id, stream_index, occurred_on, recorded_on, type, data
 			FROM events WHERE store_index >= ? ORDER BY store_index ASC LIMIT ?,?;`, version, lo.Offset, lo.Limit)
-	} else {
-		rows, err = s.db.Query(`SELECT id, store_index, stream_id, stream_index, occurred_on, recorded_on, type, data
-			FROM events WHERE stream_index >= ? AND stream_id = ? ORDER BY stream_index ASC LIMIT ?,?;`, version, streamID, lo.Offset, lo.Limit)
+	if err != nil {
+		return nil, err
 	}
+	defer rows.Close()
+
+	res := RawEvents{}
+	for rows.Next() {
+		evt, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		res = append(res, evt)
+	}
+	return res, nil
+}
+
+func (s *SqliteXStore) LoadStreamSliceFromVersion(streamID StreamID, version uint64, lo LimitOffset) (RawEvents, error) {
+	rows, err := s.db.Query(`SELECT id, store_index, stream_id, stream_index, occurred_on, recorded_on, type, data
+			FROM events WHERE stream_index >= ? AND stream_id = ? ORDER BY stream_index ASC LIMIT ?,?;`, version, streamID, lo.Offset, lo.Limit)
 	if err != nil {
 		return nil, err
 	}

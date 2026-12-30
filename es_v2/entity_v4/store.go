@@ -308,3 +308,11 @@ func (s *Store[T]) createTx(tx *sql.Tx, ent T, meta esv2.MetaData) (UpdateResult
 		StoreVersion: s.events.StoreVersionTx(tx),
 	}, nil
 }
+
+func (s *Store[T]) EventsSinceVersion(ver uint64, limit int) ([]esv2.RawEvent, error) {
+	rawEs, err := s.events.LoadAllStreamsSliceFromVersion(ver, esv2.LimitOffset{Offset: 0, Limit: uint64(limit)})
+	if err != nil {
+		return nil, fmt.Errorf("events.load-slice: %w", err)
+	}
+	return rawEs, nil
+}

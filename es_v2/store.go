@@ -56,8 +56,8 @@ type Store interface {
 
 	AppendToStream(streamID StreamID, expectedVersion uint64, events ...RawEvent) error
 
-	LoadSlice(streamID StreamID, lo LimitOffset) (RawEvents, error)
-	LoadSliceFromVersion(streamID StreamID, version uint64, lo LimitOffset) (RawEvents, error)
+	LoadAllStreamsSliceFromVersion(version uint64, lo LimitOffset) (RawEvents, error)
+	LoadStreamSliceFromVersion(streamID StreamID, version uint64, lo LimitOffset) (RawEvents, error)
 
 	Find(id string) (RawEvent, query.Found, error)
 }
